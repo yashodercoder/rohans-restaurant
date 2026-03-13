@@ -1,0 +1,1211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Rohan's Restaurant</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a0a2e;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Press Start 2P', monospace;
+  }
+  canvas { display: block; image-rendering: pixelated; cursor: default; }
+  canvas.clickable { cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="660"></canvas>
+<script>
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+
+const W = 800, H = 660;
+const HEADER_H = 56;
+const FLOOR_H = 300;
+const DIVIDER_Y = HEADER_H + FLOOR_H;  // 356
+const KITCHEN_Y = DIVIDER_Y + 36;       // 392
+const STATUS_Y  = KITCHEN_Y + 195;      // 587
+const STATION_W = 150, STATION_H = 80;
+
+const PAL = {
+  bg:'#1a0a2e', floor:'#2d1b4e', floorLine:'#3d2b5e', wall:'#0f0620',
+  header:'#0f0620', divider:'#7c3f00', kitchen:'#1c0e30', statusBg:'#0d0520',
+  text:'#f0e6ff', textDim:'#6a4a8a', accent:'#ff6b35', gold:'#ffd700',
+  green:'#44ff88', red:'#ff4444', blue:'#44aaff', teal:'#00d4aa',
+  table:'#5c3317', tableDark:'#3d2210', chair:'#8b5e3c', barTop:'#9b6b40',
+  patGreen:'#22cc66', patYellow:'#ffcc00', patRed:'#ff3333',
+};
+
+const DISHES = {
+  BURGER:{ key:'BURGER', name:'Burger', emoji:'🍔', cookMs:4000, base:12, tip:5, color:'#e87a2a' },
+  PIZZA: { key:'PIZZA',  name:'Pizza',  emoji:'🍕', cookMs:6000, base:15, tip:6, color:'#cc3333' },
+  SALAD: { key:'SALAD',  name:'Salad',  emoji:'🥗', cookMs:2500, base:10, tip:4, color:'#44bb44' },
+  PASTA: { key:'PASTA',  name:'Pasta',  emoji:'🍝', cookMs:5000, base:14, tip:5, color:'#ddaa33' },
+};
+const DISH_KEYS = Object.keys(DISHES);
+
+const TABLE_SLOTS = [
+  { x:170, y:HEADER_H+50  },
+  { x:450, y:HEADER_H+50  },
+  { x:170, y:HEADER_H+170 },
+  { x:450, y:HEADER_H+170 },
+];
+
+// Slots 0-3 = base row, 4 = extra burger, 5 = extra pizza
+const STATION_SLOT_DEFS = [
+  { x:25,  y:KITCHEN_Y+10,  dish:'BURGER' },
+  { x:200, y:KITCHEN_Y+10,  dish:'PIZZA'  },
+  { x:375, y:KITCHEN_Y+10,  dish:'SALAD'  },
+  { x:550, y:KITCHEN_Y+10,  dish:'PASTA'  },
+  { x:25,  y:KITCHEN_Y+100, dish:'BURGER' },
+  { x:200, y:KITCHEN_Y+100, dish:'PIZZA'  },
+];
+
+const PATIENCE_FULL = 30000;
+const EAT_MS = 3000;
+
+const DAYS = [
+  { customers:5,  spawnMs:7000, label:'Lunch Rush'      },
+  { customers:7,  spawnMs:5500, label:'Dinner Crowd'    },
+  { customers:9,  spawnMs:4500, label:'Friday Night'    },
+  { customers:11, spawnMs:3500, label:'Weekend Madness' },
+  { customers:14, spawnMs:2800, label:'Grand Finale'    },
+];
+
+const UPGRADE_DEFS = [
+  { key:'ovenSpeed',   label:'Faster Oven',  emoji:'⚡',  max:3, costs:[20,35,55], desc:'-15% cook time'     },
+  { key:'extraBurger', label:'Extra Grill',  emoji:'🔥',  max:1, costs:[40],       desc:'2nd burger station' },
+  { key:'extraPizza',  label:'Pizza Oven',   emoji:'🍕',  max:1, costs:[50],       desc:'2nd pizza station'  },
+  { key:'waiter',      label:'Hire Waiter',  emoji:'🧑',  max:1, costs:[45],       desc:'Auto-takes orders'  },
+  { key:'cook',        label:'Hire Cook',    emoji:'👨‍🍳', max:1, costs:[55],       desc:'Auto-serves food'   },
+  { key:'cozyDecor',   label:'Cozy Decor',   emoji:'🕯️', max:2, costs:[20,35],    desc:'+25% patience'      },
+];
+
+// ─── UPGRADES & WALLET ────────────────────────────────────────────────────────
+
+const upgrades = { ovenSpeed:0, extraBurger:0, extraPizza:0, waiter:0, cook:0, cozyDecor:0 };
+
+// ─── STATE ────────────────────────────────────────────────────────────────────
+
+let state = 'TITLE'; // TITLE | PLAYING | SHOP | GAME_OVER
+let day = 0;
+let score  = 0;  // cumulative, never decrements (used for ranking)
+let wallet = 0;  // spendable money
+let dayScore = 0, dayTips = 0;
+let customersServed = 0, customersAngry = 0, customersSpawned = 0;
+let spawnTimer = 0, dayStartTime = 0;
+let dailySpecial = null;
+let happyHour = { active:false, timeLeft:0, triggered:false, triggerAt:Infinity };
+let autoWaiterTimer = 8000, autoCookTimer = 6000;
+let shopButtons = [], continueButton = null;
+let vipNotifiedToday = false;
+
+// Head Chef Mode
+let headChefMode = false;
+let orderQueue = [];    // { id, customerId, tableIdx, dish }
+let selectedOrder = null;
+let queueButtons = [];
+let queueIdCtr = 0;
+
+let tables = [null,null,null,null];
+let stations = [];
+let playerHand = null;
+let particles = [], floats = [], notifications = [];
+let nextCustomerId = 1;
+
+// ─── HELPERS ─────────────────────────────────────────────────────────────────
+
+function getCookMs(dishKey) {
+  return DISHES[dishKey].cookMs * (1 - 0.15 * upgrades.ovenSpeed) * (happyHour.active ? 0.5 : 1);
+}
+
+function getEffectivePatience() {
+  return PATIENCE_FULL * (1 + 0.25 * upgrades.cozyDecor);
+}
+
+function getPayout(customer) {
+  const dish = DISHES[customer.dish];
+  const specialBonus = dailySpecial === customer.dish ? 5 : 0;
+  const baseAmt = dish.base + specialBonus;
+  const pct = customer.patience / getEffectivePatience();
+  const tipAmt = pct > 0.6 ? dish.tip : pct > 0.3 ? Math.ceil(dish.tip / 2) : 0;
+  const mult = customer.vip ? 2 : 1;
+  return { total:(baseAmt + tipAmt)*mult, tip:tipAmt*mult, specialBonus };
+}
+
+function initStations() {
+  stations = [];
+  for (let i = 0; i < 4; i++) {
+    stations.push({ dish:STATION_SLOT_DEFS[i].dish, slotIdx:i,
+      cooking:false, progress:0, done:false, forCustomerId:null, tableIdx:null });
+  }
+  if (upgrades.extraBurger) stations.push({ dish:'BURGER', slotIdx:4,
+    cooking:false, progress:0, done:false, forCustomerId:null, tableIdx:null });
+  if (upgrades.extraPizza)  stations.push({ dish:'PIZZA',  slotIdx:5,
+    cooking:false, progress:0, done:false, forCustomerId:null, tableIdx:null });
+}
+
+function addFloat(text, x, y, color) {
+  floats.push({ text, x, y, color, life:90, alpha:1 });
+}
+
+function addNotification(msg) {
+  notifications.push({ msg, life:180 });
+}
+
+function isFullyUpgraded() {
+  return upgrades.ovenSpeed>=3 && upgrades.extraBurger>=1 &&
+         upgrades.extraPizza>=1 && upgrades.waiter>=1 &&
+         upgrades.cook>=1 && upgrades.cozyDecor>=2;
+}
+
+function spawnParticleBurst(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = (Math.PI*2*i)/count + Math.random()*0.5;
+    const speed = 2 + Math.random()*3;
+    particles.push({ x, y, vx:Math.cos(angle)*speed, vy:Math.sin(angle)*speed-2,
+      color, life:40+Math.random()*30, maxLife:70, alpha:1, size:3+Math.random()*3 });
+  }
+}
+
+// ─── CUSTOMER ────────────────────────────────────────────────────────────────
+
+function spawnCustomer() {
+  const empty = tables.map((t,i) => t===null?i:-1).filter(i=>i>=0);
+  if (empty.length === 0) return;
+  const tableIdx = empty[Math.floor(Math.random()*empty.length)];
+  const dishKey  = DISH_KEYS[Math.floor(Math.random()*DISH_KEYS.length)];
+  const slot = TABLE_SLOTS[tableIdx];
+  const isVIP = day >= 1 && Math.random() < (day >= 3 ? 0.3 : 0.2);
+  const customer = {
+    id: nextCustomerId++, tableIdx, dish: dishKey,
+    state: 'SEATED', patience: getEffectivePatience(),
+    patienceDrainRate: isVIP ? 1.8 : 1,
+    cookTimer:0, eatTimer:EAT_MS,
+    x: slot.x, y: slot.y, wobble:0, spawnAnim:0,
+    color: `hsl(${Math.random()*360|0},60%,65%)`,
+    angry: false, vip: isVIP,
+  };
+  tables[tableIdx] = customer;
+  customersSpawned++;
+  if (isVIP && !vipNotifiedToday) {
+    vipNotifiedToday = true;
+    addNotification('⭐ VIP Customer! Higher tips, less patience!');
+  }
+}
+
+// ─── KITCHEN ─────────────────────────────────────────────────────────────────
+
+function startCooking(stationIdx, tableIdx, customerId) {
+  const s = stations[stationIdx];
+  if (s.cooking || s.done) return;
+  s.cooking = true; s.progress = 0; s.done = false;
+  s.forCustomerId = customerId; s.tableIdx = tableIdx;
+  const def = STATION_SLOT_DEFS[s.slotIdx];
+  spawnParticleBurst(def.x + STATION_W/2, def.y + STATION_H/2, '#ffcc44', 6);
+  addFloat('Cooking!', def.x + 20, def.y - 10, PAL.gold);
+}
+
+function pickupDish(stationIdx) {
+  const s = stations[stationIdx];
+  if (!s.done) return;
+  playerHand = { dish:s.dish, customerId:s.forCustomerId, tableIdx:s.tableIdx };
+  s.cooking = false; s.done = false; s.progress = 0;
+  s.forCustomerId = null; s.tableIdx = null;
+  s.dish = STATION_SLOT_DEFS[s.slotIdx].dish; // restore default for head chef mode
+  const def = STATION_SLOT_DEFS[s.slotIdx];
+  addFloat('Picked up!', def.x + 20, def.y - 10, PAL.teal);
+}
+
+function assignOrderToStation(order, stationIdx) {
+  const s = stations[stationIdx];
+  if (s.cooking || s.done) { addNotification('That station is busy — pick another!'); return; }
+  orderQueue = orderQueue.filter(o => o.id !== order.id);
+  selectedOrder = null;
+  s.dish = order.dish;
+  s.cooking = true; s.progress = 0; s.done = false;
+  s.forCustomerId = order.customerId; s.tableIdx = order.tableIdx;
+  const def = STATION_SLOT_DEFS[s.slotIdx];
+  spawnParticleBurst(def.x+STATION_W/2, def.y+STATION_H/2, '#ffcc44', 8);
+  addFloat(`${DISHES[order.dish].emoji} Assigned!`, def.x+20, def.y-10, PAL.gold);
+}
+
+// ─── INTERACTIONS ─────────────────────────────────────────────────────────────
+
+function handleClick(cx, cy) {
+  if (state === 'TITLE')     { startDay(); return; }
+  if (state === 'GAME_OVER') { resetGame(); return; }
+  if (state === 'SHOP') {
+    for (const btn of shopButtons) {
+      if (cx >= btn.x && cx <= btn.x+btn.w && cy >= btn.y && cy <= btn.y+btn.h) {
+        buyUpgrade(btn.key, btn.cost); return;
+      }
+    }
+    if (continueButton) {
+      const b = continueButton;
+      if (cx >= b.x && cx <= b.x+b.w && cy >= b.y && cy <= b.y+b.h) { nextDay(); return; }
+    }
+    return;
+  }
+  if (state !== 'PLAYING') return;
+
+  // Head Chef Mode: only interact with queue + station assignment
+  if (headChefMode) {
+    // Click a queue card to select/deselect it
+    for (const qb of queueButtons) {
+      if (cx>=qb.x && cx<=qb.x+qb.w && cy>=qb.y && cy<=qb.y+qb.h) {
+        selectedOrder = (selectedOrder && selectedOrder.id===qb.order.id) ? null : qb.order;
+        return;
+      }
+    }
+    // Click a station to assign the selected order
+    if (selectedOrder) {
+      for (let i = 0; i < stations.length; i++) {
+        const def = STATION_SLOT_DEFS[stations[i].slotIdx];
+        if (cx>=def.x && cx<=def.x+STATION_W && cy>=def.y && cy<=def.y+STATION_H) {
+          assignOrderToStation(selectedOrder, i); return;
+        }
+      }
+    }
+    return;
+  }
+
+  for (let i = 0; i < tables.length; i++) {
+    const c = tables[i]; if (!c) continue;
+    const slot = TABLE_SLOTS[i];
+    if (Math.abs(cx - slot.x) < 55 && Math.abs(cy - slot.y) < 55) { tableClicked(i, c); return; }
+  }
+  for (let i = 0; i < stations.length; i++) {
+    const def = STATION_SLOT_DEFS[stations[i].slotIdx];
+    if (cx >= def.x && cx <= def.x+STATION_W && cy >= def.y && cy <= def.y+STATION_H) {
+      stationClicked(i); return;
+    }
+  }
+}
+
+function tableClicked(tableIdx, customer) {
+  if (customer.state === 'SEATED') {
+    if (headChefMode) {
+      // Just queue — player assigns to stations
+      customer.state = 'ORDERED';
+      customer.patienceDrainRate = customer.vip ? 0.9 : 0.5;
+      orderQueue.push({ id:queueIdCtr++, customerId:customer.id, tableIdx, dish:customer.dish });
+      const slot = TABLE_SLOTS[tableIdx];
+      addFloat('📋 Queued!', slot.x-20, slot.y-60, PAL.teal);
+      spawnParticleBurst(slot.x, slot.y-20, PAL.teal, 6);
+      return;
+    }
+    const stationIdx = stations.findIndex(s => s.dish === customer.dish && !s.cooking && !s.done);
+    if (stationIdx === -1) {
+      const slot = TABLE_SLOTS[tableIdx];
+      addFloat('Kitchen busy!', slot.x - 30, slot.y - 60, PAL.red);
+      addNotification('Kitchen is busy — wait a moment!');
+      customer.wobble = 8; return;
+    }
+    customer.state = 'ORDERED';
+    customer.patienceDrainRate = customer.vip ? 0.9 : 0.5;
+    startCooking(stationIdx, tableIdx, customer.id);
+    const slot = TABLE_SLOTS[tableIdx];
+    addFloat('Order taken!', slot.x - 20, slot.y - 60, PAL.green);
+    spawnParticleBurst(slot.x, slot.y - 20, PAL.green, 8);
+  } else if (customer.state === 'FOOD_READY') {
+    if (playerHand && playerHand.customerId === customer.id) {
+      serveCustomer(tableIdx, customer);
+    } else if (playerHand) {
+      addFloat('Wrong table!', TABLE_SLOTS[tableIdx].x - 20, TABLE_SLOTS[tableIdx].y - 60, PAL.red);
+      customer.wobble = 6;
+    } else {
+      addFloat('Grab the dish first!', TABLE_SLOTS[tableIdx].x - 40, TABLE_SLOTS[tableIdx].y - 60, PAL.accent);
+      customer.wobble = 6;
+    }
+  }
+}
+
+function stationClicked(stationIdx) {
+  const s = stations[stationIdx];
+  const def = STATION_SLOT_DEFS[s.slotIdx];
+  if (s.done) {
+    pickupDish(stationIdx);
+    if (playerHand && tables[playerHand.tableIdx]) {
+      const c = tables[playerHand.tableIdx];
+      if (c && c.state === 'ORDERED') {
+        c.state = 'FOOD_READY';
+        c.patienceDrainRate = c.vip ? 2.7 : 1.5;
+      }
+    }
+  } else if (!s.cooking) {
+    addFloat('Nothing here', def.x + 20, def.y - 10, PAL.textDim);
+  } else {
+    addFloat('Still cooking...', def.x + 20, def.y - 10, PAL.textDim);
+  }
+}
+
+function serveCustomer(tableIdx, customer) {
+  const { total, tip, specialBonus } = getPayout(customer);
+  score  += total;
+  wallet += total;
+  dayScore += total;
+  dayTips  += tip;
+  customersServed++;
+  playerHand = null;
+  customer.state = 'EATING';
+  customer.patienceDrainRate = 0;
+  const slot = TABLE_SLOTS[tableIdx];
+  addFloat(`+$${total}`, slot.x + 10, slot.y - 60, PAL.gold);
+  if (tip > 0)          addFloat(`+$${tip} tip!`, slot.x + 10, slot.y - 80, PAL.teal);
+  if (specialBonus > 0) addFloat(`⭐ +$${specialBonus} special!`, slot.x - 40, slot.y - 96, PAL.accent);
+  if (customer.vip)     addFloat('⭐ VIP!', slot.x - 20, slot.y - 112, PAL.gold);
+  spawnParticleBurst(slot.x, slot.y, PAL.gold, 14);
+}
+
+function buyUpgrade(key, cost) {
+  if (wallet < cost) return;
+  wallet -= cost;
+  upgrades[key]++;
+  initStations();
+  const def = UPGRADE_DEFS.find(d => d.key === key);
+  addNotification(`Upgraded: ${def.label}!`);
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────────
+
+let lastTime = 0;
+function update(now) {
+  const dt = Math.min(now - lastTime, 100);
+  lastTime = now;
+  if (state !== 'PLAYING') return;
+
+  const cfg = DAYS[day];
+
+  // Happy hour
+  if (day >= 1 && !happyHour.triggered) {
+    if (now - dayStartTime >= happyHour.triggerAt) {
+      happyHour.active = true; happyHour.triggered = true; happyHour.timeLeft = 20000;
+      addNotification('✨ HAPPY HOUR! Cooking 2x faster for 20s!');
+    }
+  }
+  if (happyHour.active) {
+    happyHour.timeLeft -= dt;
+    if (happyHour.timeLeft <= 0) { happyHour.active = false; addNotification('Happy Hour ended!'); }
+  }
+
+  // Spawn
+  if (customersSpawned < cfg.customers) {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnCustomer();
+      spawnTimer = cfg.spawnMs + (Math.random() - 0.5) * 1000;
+    }
+  }
+
+  // Auto-waiter
+  if (upgrades.waiter) {
+    autoWaiterTimer -= dt;
+    const waiterInterval = headChefMode ? 1800 : 8000;
+    if (autoWaiterTimer <= 0) {
+      autoWaiterTimer = waiterInterval;
+      if (headChefMode) {
+        // Queue ALL seated customers immediately
+        for (let i = 0; i < tables.length; i++) {
+          const c = tables[i];
+          if (c && c.state === 'SEATED') { tableClicked(i, c); }
+        }
+      } else {
+        for (let i = 0; i < tables.length; i++) {
+          const c = tables[i];
+          if (c && c.state === 'SEATED') {
+            const si = stations.findIndex(s => s.dish === c.dish && !s.cooking && !s.done);
+            if (si !== -1) {
+              const slot = TABLE_SLOTS[i];
+              addFloat('🧑 Auto!', slot.x - 20, slot.y - 40, PAL.teal);
+              tableClicked(i, c); break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Auto-cook
+  if (upgrades.cook) {
+    autoCookTimer -= dt;
+    const cookInterval = headChefMode ? 2500 : 6000;
+    if (autoCookTimer <= 0) {
+      autoCookTimer = cookInterval;
+      if (headChefMode) {
+        // Serve ALL done stations
+        for (let i = 0; i < stations.length; i++) {
+          const s = stations[i];
+          if (!s.done) continue;
+          const customer = s.tableIdx !== null ? tables[s.tableIdx] : null;
+          if (!customer || customer.id !== s.forCustomerId) {
+            // Customer left — clear station
+            s.done = false; s.progress = 0; s.forCustomerId = null; s.tableIdx = null;
+            s.dish = STATION_SLOT_DEFS[s.slotIdx].dish; continue;
+          }
+          const def = STATION_SLOT_DEFS[s.slotIdx];
+          addFloat('👨‍🍳 Serving!', def.x+20, def.y-10, PAL.teal);
+          pickupDish(i);
+          if (playerHand) {
+            const ti = playerHand.tableIdx;
+            const c = tables[ti];
+            if (c && c.state === 'FOOD_READY' && c.id === playerHand.customerId) {
+              serveCustomer(ti, c);
+            } else { playerHand = null; }
+          }
+        }
+      } else if (!playerHand) {
+        const si = stations.findIndex(s => s.done);
+        if (si !== -1) {
+          const def = STATION_SLOT_DEFS[stations[si].slotIdx];
+          addFloat('👨‍🍳 Auto!', def.x + 20, def.y - 10, PAL.teal);
+          pickupDish(si);
+          if (playerHand && tables[playerHand.tableIdx]) {
+            const c = tables[playerHand.tableIdx];
+            if (c && c.state === 'ORDERED') {
+              c.state = 'FOOD_READY';
+              c.patienceDrainRate = c.vip ? 2.7 : 1.5;
+            }
+          }
+          if (playerHand) {
+            const ti = playerHand.tableIdx;
+            const c = tables[ti];
+            if (c && c.state === 'FOOD_READY' && c.id === playerHand.customerId) {
+              const slot = TABLE_SLOTS[ti];
+              addFloat('👨‍🍳 Served!', slot.x - 20, slot.y - 40, PAL.teal);
+              serveCustomer(ti, c);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Update customers
+  let allDone = customersSpawned >= cfg.customers;
+  for (let i = 0; i < tables.length; i++) {
+    const c = tables[i]; if (!c) continue;
+    allDone = false;
+    if (c.wobble > 0) c.wobble = Math.max(0, c.wobble - dt * 0.02);
+    if (c.spawnAnim < 1) c.spawnAnim = Math.min(1, c.spawnAnim + dt / 400);
+
+    if (c.state === 'EATING') {
+      c.eatTimer -= dt;
+      if (c.eatTimer <= 0) { c.state = 'LEAVING'; tables[i] = null; }
+    } else if (c.state === 'SEATED' || c.state === 'ORDERED' || c.state === 'FOOD_READY') {
+      c.patience -= dt * c.patienceDrainRate;
+      if (c.patience <= 0) {
+        c.patience = 0; c.state = 'ANGRY'; c.angry = true;
+        customersAngry++;
+        wallet = Math.max(0, wallet - 5);
+        dayScore = Math.max(0, dayScore - 5);
+        const slot = TABLE_SLOTS[i];
+        addFloat('-$5', slot.x, slot.y - 60, PAL.red);
+        addFloat('LEFT ANGRY!', slot.x - 30, slot.y - 80, PAL.red);
+        spawnParticleBurst(slot.x, slot.y, PAL.red, 10);
+        // Remove from queue if not yet assigned
+        orderQueue = orderQueue.filter(o => o.customerId !== c.id);
+        if (selectedOrder && selectedOrder.customerId === c.id) selectedOrder = null;
+        stations.forEach(s => {
+          if (s.forCustomerId === c.id) {
+            s.cooking = false; s.done = false; s.progress = 0;
+            s.forCustomerId = null; s.tableIdx = null;
+            s.dish = STATION_SLOT_DEFS[s.slotIdx].dish; // restore default
+          }
+        });
+        if (playerHand && playerHand.customerId === c.id) playerHand = null;
+        setTimeout(() => { tables[i] = null; }, 1500);
+      }
+    }
+  }
+
+  // Cook stations
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    if (s.cooking && !s.done) {
+      s.progress = Math.min(1, s.progress + dt / getCookMs(s.dish));
+      if (s.progress >= 1) {
+        s.cooking = false; s.done = true;
+        const c = tables[s.tableIdx];
+        if (c && c.state === 'ORDERED') {
+          c.state = 'FOOD_READY';
+          c.patienceDrainRate = c.vip ? 2.7 : 1.5;
+        }
+        const def = STATION_SLOT_DEFS[s.slotIdx];
+        addFloat('Ready!', def.x + 20, def.y - 10, PAL.green);
+        spawnParticleBurst(def.x + STATION_W/2, def.y + STATION_H/2, PAL.green, 8);
+      }
+    }
+  }
+
+  // Day end check
+  const tablesEmpty  = tables.every(t => t === null);
+  const stationsIdle = stations.every(s => !s.cooking && !s.done);
+  if (customersSpawned >= cfg.customers && tablesEmpty && stationsIdle && !playerHand) {
+    endDay();
+  }
+
+  // Particles
+  particles = particles.filter(p => p.life > 0);
+  particles.forEach(p => {
+    p.x += p.vx * dt/16; p.y += p.vy * dt/16;
+    p.vy += 0.15 * dt/16; p.life -= dt/16; p.alpha = p.life / p.maxLife;
+  });
+
+  // Floats
+  floats = floats.filter(f => f.life > 0);
+  floats.forEach(f => { f.y -= 0.04 * dt/16; f.life -= dt/16; f.alpha = Math.min(1, f.life/30); });
+
+  // Notifications
+  notifications = notifications.filter(n => n.life > 0);
+  notifications.forEach(n => n.life -= dt/16);
+}
+
+// ─── GAME FLOW ────────────────────────────────────────────────────────────────
+
+function startDay() {
+  state = 'PLAYING';
+  tables = [null, null, null, null];
+  initStations();
+  playerHand = null;
+  dayScore = 0; dayTips = 0;
+  customersServed = 0; customersAngry = 0; customersSpawned = 0;
+  spawnTimer = 1500;
+  particles = []; floats = []; notifications = [];
+  dayStartTime = performance.now();
+  dailySpecial = DISH_KEYS[Math.floor(Math.random() * DISH_KEYS.length)];
+  happyHour = { active:false, timeLeft:0, triggered:false,
+    triggerAt: day >= 1 ? 15000 + Math.random() * 25000 : Infinity };
+  autoWaiterTimer = 8000; autoCookTimer = 6000;
+  vipNotifiedToday = false;
+  shopButtons = []; continueButton = null;
+
+  // Head Chef Mode activates when all upgrades are maxed
+  const wasHeadChef = headChefMode;
+  headChefMode = isFullyUpgraded();
+  orderQueue = []; selectedOrder = null; queueButtons = []; queueIdCtr = 0;
+  if (headChefMode && !wasHeadChef) {
+    notifications.push({ msg:'🎩 HEAD CHEF MODE! Staff runs floor — you route orders.', life:350 });
+  }
+}
+
+function endDay() { state = 'SHOP'; shopButtons = []; }
+
+function nextDay() {
+  day++;
+  if (day >= DAYS.length) state = 'GAME_OVER';
+  else startDay();
+}
+
+function resetGame() {
+  day = 0; score = 0; wallet = 0;
+  Object.keys(upgrades).forEach(k => upgrades[k] = 0);
+  state = 'TITLE';
+}
+
+// ─── DRAW UTILS ───────────────────────────────────────────────────────────────
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+function px(size) { return `${size}px 'Press Start 2P', monospace`; }
+
+function drawRoundRect(x, y, w, h, r, fill, stroke, strokeW=2) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+  if (fill)   { ctx.fillStyle   = fill;   ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = strokeW; ctx.stroke(); }
+}
+
+function drawText(text, x, y, color, size, align='left', baseline='alphabetic') {
+  ctx.font = px(size); ctx.fillStyle = color;
+  ctx.textAlign = align; ctx.textBaseline = baseline;
+  ctx.fillText(text, x, y);
+}
+
+// ─── DRAW GAME ELEMENTS ───────────────────────────────────────────────────────
+
+function drawCustomer(c, slot) {
+  const scale = c.spawnAnim;
+  const wobOff = Math.sin(Date.now()/120) * (c.state==='ANGRY'?4:1) * Math.min(c.wobble,3);
+  ctx.save(); ctx.translate(slot.x + wobOff, slot.y); ctx.scale(scale, scale);
+
+  // Chair back
+  ctx.fillStyle = PAL.chair;
+  ctx.fillRect(-22,-20,44,8); ctx.fillRect(-22,-20,6,30); ctx.fillRect(16,-20,6,30);
+
+  // Body
+  ctx.fillStyle = c.state === 'ANGRY' ? '#cc3333' : c.color;
+  ctx.fillRect(-12,0,24,26);
+
+  // Head
+  ctx.fillStyle = '#f5cba7'; ctx.fillRect(-10,-24,20,22);
+
+  // Eyes
+  ctx.fillStyle = '#222';
+  if (c.state === 'ANGRY') {
+    ctx.fillRect(-6,-18,5,3); ctx.fillRect(1,-18,5,3);
+    ctx.fillStyle = '#333'; ctx.fillRect(-8,-21,6,2); ctx.fillRect(2,-21,6,2);
+  } else if (c.state === 'EATING') {
+    ctx.beginPath(); ctx.arc(-3,-15,3,0,Math.PI); ctx.arc(7,-15,3,0,Math.PI); ctx.fill();
+  } else {
+    ctx.fillRect(-6,-16,5,4); ctx.fillRect(1,-16,5,4);
+  }
+
+  // VIP badge
+  if (c.vip) {
+    ctx.font = '13px serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('⭐', 14, -36);
+  }
+
+  ctx.restore();
+}
+
+function drawPatience(c, slot) {
+  const pct = c.patience / getEffectivePatience();
+  const bw=80, bh=8, bx=slot.x - bw/2, by=slot.y - 56;
+  ctx.fillStyle = '#111'; ctx.fillRect(bx-1, by-1, bw+2, bh+2);
+  ctx.fillStyle = pct>0.6 ? PAL.patGreen : pct>0.3 ? PAL.patYellow : PAL.patRed;
+  ctx.fillRect(bx, by, bw*pct, bh);
+  if (pct < 0.3) {
+    const pulse = Math.sin(Date.now()/150)*0.5+0.5;
+    ctx.fillStyle = `rgba(255,50,50,${pulse*0.4})`; ctx.fillRect(bx, by, bw, bh);
+  }
+  // VIP border
+  if (c.vip) { ctx.strokeStyle = PAL.gold; ctx.lineWidth = 1; ctx.strokeRect(bx-1,by-1,bw+2,bh+2); }
+}
+
+function drawSpeechBubble(c, slot, text) {
+  const bx=slot.x+18, by=slot.y-80, bw=text.length*9+16, bh=24;
+  drawRoundRect(bx, by, bw, bh, 6, 'white', '#333', 2);
+  ctx.beginPath(); ctx.moveTo(bx+10,by+bh); ctx.lineTo(bx+4,by+bh+10); ctx.lineTo(bx+20,by+bh);
+  ctx.fillStyle='white'; ctx.fill(); ctx.strokeStyle='#333'; ctx.lineWidth=1; ctx.stroke();
+  ctx.font=`10px 'Press Start 2P', monospace`; ctx.fillStyle='#222';
+  ctx.textAlign='left'; ctx.textBaseline='middle'; ctx.fillText(text, bx+8, by+bh/2);
+}
+
+function drawTable(tableIdx) {
+  const slot = TABLE_SLOTS[tableIdx];
+  drawRoundRect(slot.x-38, slot.y-6, 76, 30, 4, PAL.table, PAL.tableDark, 3);
+  drawRoundRect(slot.x-36, slot.y-4, 72, 26, 3, PAL.barTop, null);
+  ctx.fillStyle = PAL.tableDark;
+  ctx.fillRect(slot.x-30, slot.y+22, 6, 18); ctx.fillRect(slot.x+24, slot.y+22, 6, 18);
+}
+
+function drawStation(stationIdx) {
+  const s = stations[stationIdx];
+  const def = STATION_SLOT_DEFS[s.slotIdx];
+  const dish = DISHES[s.dish];
+  const sx = def.x, sy = def.y;
+  const hhGlow = happyHour.active && s.cooking;
+  const isOpen = headChefMode && !s.cooking && !s.done;
+  const isTarget = headChefMode && selectedOrder && !s.cooking && !s.done;
+  const targetPulse = isTarget ? Math.sin(Date.now()/200)*0.5+0.5 : 0;
+
+  const borderColor = s.done ? '#44ff88'
+    : isTarget ? `rgba(68,255,136,${0.5+targetPulse*0.5})`
+    : s.cooking ? (hhGlow ? PAL.gold : '#ffcc44')
+    : isOpen ? '#2a5a2a'
+    : '#4a2a6a';
+
+  drawRoundRect(sx, sy, STATION_W, STATION_H, 8,
+    isTarget ? `rgba(30,60,30,${0.5+targetPulse*0.3})` : '#2a1845',
+    borderColor, isTarget ? 3 : 2);
+
+  if (s.done) {
+    ctx.shadowColor='#44ff88'; ctx.shadowBlur=14;
+    drawRoundRect(sx+1,sy+1,STATION_W-2,STATION_H-2,7,null,'#44ff88',1);
+    ctx.shadowBlur=0;
+  }
+  if (isTarget) {
+    ctx.shadowColor='#44ff88'; ctx.shadowBlur=Math.round(8+targetPulse*10);
+    drawRoundRect(sx+1,sy+1,STATION_W-2,STATION_H-2,7,null,'#44ff88',1);
+    ctx.shadowBlur=0;
+  }
+  if (hhGlow) {
+    const p = Math.sin(Date.now()/150)*0.4+0.6;
+    ctx.shadowColor=PAL.gold; ctx.shadowBlur=Math.round(p*18);
+    drawRoundRect(sx+1,sy+1,STATION_W-2,STATION_H-2,7,null,PAL.gold,1);
+    ctx.shadowBlur=0;
+  }
+
+  // Dish emoji — faded default when OPEN in head chef mode
+  ctx.font='24px serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  if (isOpen) {
+    ctx.globalAlpha = 0.22;
+    ctx.fillText(DISHES[STATION_SLOT_DEFS[s.slotIdx].dish].emoji, sx+STATION_W/2, sy+22);
+    ctx.globalAlpha = 1;
+  } else {
+    ctx.fillText(dish.emoji, sx+STATION_W/2, sy+22);
+  }
+  drawText(isOpen ? DISHES[STATION_SLOT_DEFS[s.slotIdx].dish].name : dish.name,
+    sx+STATION_W/2, sy+40, isOpen ? '#2a4a2a' : PAL.textDim, 5, 'center');
+
+  if (s.cooking) {
+    const barW = STATION_W - 16;
+    ctx.fillStyle='#111'; ctx.fillRect(sx+8, sy+52, barW, 12);
+    ctx.fillStyle = hhGlow ? PAL.gold : dish.color;
+    ctx.fillRect(sx+8, sy+52, barW*s.progress, 12);
+    drawText('COOKING', sx+STATION_W/2, sy+63, PAL.text, 4, 'center', 'middle');
+  } else if (s.done) {
+    drawRoundRect(sx+16, sy+50, STATION_W-32, 20, 4, PAL.green, null);
+    drawText('READY!', sx+STATION_W/2, sy+65, PAL.wall, 7, 'center', 'middle');
+  } else if (isOpen) {
+    drawRoundRect(sx+28, sy+50, STATION_W-56, 20, 4, '#1a3a1a', '#2a6a2a', 1);
+    drawText('OPEN', sx+STATION_W/2, sy+65, isTarget ? PAL.green : '#2a8a2a', 6, 'center', 'middle');
+  } else {
+    drawText('IDLE', sx+STATION_W/2, sy+63, PAL.textDim, 5, 'center', 'middle');
+  }
+}
+
+function drawHand() {
+  if (!playerHand) return;
+  const dish = DISHES[playerHand.dish];
+  const slot = TABLE_SLOTS[playerHand.tableIdx];
+  drawRoundRect(slot.x+38, slot.y-42, 36, 36, 6, '#2a1845', '#44ff88', 2);
+  ctx.font='20px serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(dish.emoji, slot.x+56, slot.y-24);
+}
+
+function drawFloorGrid() {
+  ctx.strokeStyle=PAL.floorLine; ctx.lineWidth=1;
+  for (let x=0; x<=W; x+=40) {
+    ctx.beginPath(); ctx.moveTo(x,HEADER_H); ctx.lineTo(x,DIVIDER_Y); ctx.stroke();
+  }
+  for (let y=HEADER_H; y<=DIVIDER_Y; y+=40) {
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.save(); ctx.globalAlpha=Math.max(0,p.alpha); ctx.fillStyle=p.color;
+    ctx.fillRect(p.x-p.size/2, p.y-p.size/2, p.size, p.size); ctx.restore();
+  });
+}
+
+function drawFloats() {
+  floats.forEach(f => {
+    ctx.save(); ctx.globalAlpha=Math.max(0,f.alpha);
+    drawText(f.text, f.x, f.y, f.color, 7, 'left'); ctx.restore();
+  });
+}
+
+// ─── SCREENS ──────────────────────────────────────────────────────────────────
+
+function drawTitle() {
+  ctx.fillStyle=PAL.bg; ctx.fillRect(0,0,W,H);
+  for (let x=0;x<W;x+=40) for (let y=0;y<H;y+=40) {
+    if ((x/40+y/40)%2===0) { ctx.fillStyle='rgba(255,255,255,0.02)'; ctx.fillRect(x,y,40,40); }
+  }
+  const t = Date.now()/1000, pulse = Math.sin(t*2)*0.08+0.92;
+  drawRoundRect(80,100,640,120,16,'#2d1b4e',PAL.gold,4);
+  ctx.save(); ctx.translate(W/2,160); ctx.scale(pulse,pulse);
+  drawText("ROHAN'S",0,-30,PAL.gold,28,'center');
+  drawText('RESTAURANT',0,10,PAL.accent,20,'center');
+  ctx.restore();
+  drawText('A Retro Kitchen Adventure',W/2,252,PAL.textDim,9,'center');
+  const items=['🍔','🍕','🥗','🍝'];
+  items.forEach((em,i) => {
+    const x=160+i*160;
+    drawRoundRect(x-30,290,60,60,8,'#2a1845','#4a2a6a',2);
+    ctx.font='28px serif'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(em,x,320);
+  });
+  drawRoundRect(160,380,480,100,10,'#150830','#3d2b5e',2);
+  drawText('Take orders · Cook food · Serve fast',W/2,416,PAL.text,8,'center');
+  drawText('Keep customers happy for big tips!',W/2,438,PAL.textDim,7,'center');
+  if (Math.floor(t*2)%2===0) drawText('▶  CLICK TO START  ◀',W/2,520,PAL.green,11,'center');
+  drawText(`STARTING DAY ${day+1}: ${DAYS[day].label.toUpperCase()}`,W/2,570,PAL.accent,7,'center');
+  drawText('UPGRADES CARRY BETWEEN DAYS!',W/2,600,PAL.textDim,6,'center');
+}
+
+function drawPlaying() {
+  // Header
+  ctx.fillStyle = headChefMode ? '#0a1a0a' : PAL.header;
+  ctx.fillRect(0,0,W,HEADER_H);
+  ctx.fillStyle = headChefMode ? PAL.green : PAL.gold;
+  ctx.fillRect(0,HEADER_H-3,W,3);
+  if (headChefMode) {
+    drawText('🎩',16,32,PAL.green,14);
+    drawText("HEAD CHEF",44,22,PAL.green,9);
+    drawText("MODE",44,40,PAL.teal,7);
+  } else {
+    drawText("ROHAN'S",16,34,PAL.gold,12);
+  }
+  drawText(`DAY ${day+1}: ${DAYS[day].label.toUpperCase()}`,210,20,PAL.text,7);
+  drawText(`WALLET: $${wallet}`,210,40,PAL.accent,8);
+
+  // Daily special indicator in header
+  if (dailySpecial) {
+    const sp = DISHES[dailySpecial];
+    ctx.font='14px serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(sp.emoji, W/2, 28);
+    drawText(`SPECIAL +$5`,W/2+14,28,PAL.gold,5,'left','middle');
+  }
+
+  drawText(`SERVED: ${customersServed}/${DAYS[day].customers}`,W-16,18,PAL.teal,7,'right');
+  if (customersAngry > 0) drawText(`ANGRY: ${customersAngry}`,W-16,38,PAL.red,7,'right');
+
+  // Floor
+  ctx.fillStyle=PAL.floor; ctx.fillRect(0,HEADER_H,W,FLOOR_H); drawFloorGrid();
+  ctx.fillStyle='#3d2b5e'; ctx.fillRect(0,HEADER_H,W,12);
+  for (let x=30;x<W;x+=60) { ctx.fillStyle=PAL.accent; ctx.fillRect(x,HEADER_H+2,8,8); }
+
+  for (let i=0;i<TABLE_SLOTS.length;i++) drawTable(i);
+
+  // Customers
+  for (let i=0;i<tables.length;i++) {
+    const c=tables[i]; if (!c) continue;
+    const slot=TABLE_SLOTS[i];
+    drawCustomer(c,slot);
+    if (c.state!=='EATING'&&c.state!=='LEAVING'&&c.state!=='ANGRY') drawPatience(c,slot);
+    if (c.state==='SEATED')      drawSpeechBubble(c,slot,'?');
+    else if (c.state==='ORDERED') drawSpeechBubble(c,slot,DISHES[c.dish].emoji);
+    else if (c.state==='FOOD_READY') {
+      if (Math.floor(Date.now()/400)%2===0) drawSpeechBubble(c,slot,DISHES[c.dish].emoji+'!');
+    }
+    else if (c.state==='EATING') drawSpeechBubble(c,slot,'😊');
+    else if (c.state==='ANGRY')  drawSpeechBubble(c,slot,'😡');
+  }
+
+  // Kitchen divider
+  const hhActive = happyHour.active;
+  ctx.fillStyle = hhActive ? '#7a6400' : PAL.divider;
+  ctx.fillRect(0,DIVIDER_Y,W,36);
+  if (hhActive) {
+    const p = Math.sin(Date.now()/180)*0.5+0.5;
+    ctx.fillStyle=`rgba(255,215,0,${p*0.25})`; ctx.fillRect(0,DIVIDER_Y,W,36);
+    drawText('── ✨ HAPPY HOUR! Cooking 2x faster! ✨ ──',W/2,DIVIDER_Y+22,PAL.gold,7,'center');
+  } else {
+    const sp = dailySpecial ? ` ⭐ ${DISHES[dailySpecial].name} special` : '';
+    drawText(`── KITCHEN${sp} ──────────────────────`,W/2,DIVIDER_Y+22,'#c8903a',7,'center');
+  }
+
+  // Kitchen bg
+  ctx.fillStyle=PAL.kitchen; ctx.fillRect(0,KITCHEN_Y,W,195);
+  if (hhActive) {
+    const p2=Math.sin(Date.now()/220)*0.3+0.7;
+    ctx.fillStyle=`rgba(255,215,0,${p2*0.1})`; ctx.fillRect(0,KITCHEN_Y,W,195);
+  }
+
+  // Locked station hints (row 2)
+  if (!upgrades.extraBurger || !upgrades.extraPizza) {
+    [4,5].forEach(slotIdx => {
+      const skip = slotIdx===4 ? upgrades.extraBurger : upgrades.extraPizza;
+      if (skip) return;
+      const def=STATION_SLOT_DEFS[slotIdx];
+      ctx.globalAlpha=0.25;
+      drawRoundRect(def.x,def.y,STATION_W,STATION_H,8,'#1a0a30','#4a2a6a',1);
+      ctx.font='18px serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText('🔒', def.x+STATION_W/2, def.y+STATION_H/2);
+      ctx.globalAlpha=1;
+    });
+  }
+
+  for (let i=0;i<stations.length;i++) drawStation(i);
+
+  drawHand();
+
+  // Status bar
+  ctx.fillStyle = headChefMode ? '#081208' : PAL.statusBg;
+  ctx.fillRect(0,STATUS_Y,W,H-STATUS_Y);
+  ctx.fillStyle = headChefMode ? '#2a5a2a' : '#3d2b5e';
+  ctx.fillRect(0,STATUS_Y,W,3);
+
+  if (headChefMode) {
+    // ── HEAD CHEF: Order Queue Panel ──
+    queueButtons = [];
+    const qy = STATUS_Y + 5;
+    const cardW = 62, cardH = 55;
+    const effPat = getEffectivePatience();
+
+    if (orderQueue.length === 0) {
+      const noMsg = stations.every(s=>!s.cooking && !s.done) ? 'Waiting for orders...' : 'All orders assigned — staff on it!';
+      drawText(noMsg, W/2, STATUS_Y+35, '#3a6a3a', 7, 'center');
+    } else {
+      drawText('ORDERS:', 10, STATUS_Y+20, PAL.teal, 6, 'left');
+      drawText(selectedOrder ? '→ Click a station to assign' : 'Click an order to select it',
+        W/2, STATUS_Y+52, selectedOrder ? PAL.green : PAL.textDim, 5, 'center');
+
+      const maxVisible = Math.min(orderQueue.length, 9);
+      const totalW = maxVisible * (cardW+5) - 5;
+      let startX = Math.min(72, (W - totalW) / 2);
+
+      for (let qi = 0; qi < maxVisible; qi++) {
+        const order = orderQueue[qi];
+        const dish = DISHES[order.dish];
+        const customer = tables[order.tableIdx];
+        const pct = customer ? customer.patience / effPat : 1;
+        const isSelected = selectedOrder && selectedOrder.id === order.id;
+        const cx2 = startX + qi * (cardW+5);
+
+        const borderCol = isSelected ? PAL.green
+          : pct > 0.6 ? PAL.patGreen : pct > 0.3 ? PAL.patYellow : PAL.patRed;
+
+        drawRoundRect(cx2, qy, cardW, cardH, 6,
+          isSelected ? '#1a3a1a' : '#1a0a2e', borderCol, isSelected ? 3 : 2);
+
+        if (isSelected) {
+          ctx.shadowColor=PAL.green; ctx.shadowBlur=8;
+          drawRoundRect(cx2+1,qy+1,cardW-2,cardH-2,5,null,PAL.green,1);
+          ctx.shadowBlur=0;
+        }
+
+        ctx.font='22px serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+        ctx.fillText(dish.emoji, cx2+cardW/2, qy+20);
+
+        // Patience pip strip
+        const pips=5, pipW=(cardW-10)/pips, pipH=5;
+        for (let p=0;p<pips;p++) {
+          ctx.fillStyle = p/pips < pct ? borderCol : '#2a1a3a';
+          ctx.fillRect(cx2+5+p*(pipW+1), qy+35, pipW, pipH);
+        }
+
+        if (customer && customer.vip) {
+          ctx.font='9px serif'; ctx.textAlign='left'; ctx.textBaseline='top';
+          ctx.fillText('⭐', cx2+3, qy+3);
+        }
+
+        drawText(`T${order.tableIdx+1}`, cx2+cardW/2, qy+47, PAL.textDim, 5, 'center');
+
+        queueButtons.push({ x:cx2, y:qy, w:cardW, h:cardH, order });
+      }
+      if (orderQueue.length > maxVisible) {
+        drawText(`+${orderQueue.length-maxVisible}`, startX+maxVisible*(cardW+5), STATUS_Y+30, PAL.accent, 7);
+      }
+    }
+  } else {
+    // ── Normal status bar ──
+    let msg='';
+    if (playerHand) {
+      msg=`Carrying ${DISHES[playerHand.dish].emoji} — click customer to serve!`;
+    } else {
+      const hasDone   = stations.some(s=>s.done);
+      const hasReady  = tables.some(c=>c&&c.state==='FOOD_READY');
+      const hasSeated = tables.some(c=>c&&c.state==='SEATED');
+      if (hasDone)        msg='Food is ready! Click kitchen station to pick up.';
+      else if (hasReady)  msg='Pick up from kitchen, then serve the customer!';
+      else if (hasSeated) msg='Customers waiting — click a customer to take their order!';
+      else                msg='Waiting for customers...';
+    }
+    drawText(msg,W/2,STATUS_Y+22,PAL.text,6,'center');
+
+    const hints=[];
+    if (upgrades.waiter) hints.push('🧑 Waiter active');
+    if (upgrades.cook)   hints.push('👨‍🍳 Cook active');
+    if (hints.length) drawText(hints.join('  ·  '),W/2,STATUS_Y+46,PAL.teal,5,'center');
+  }
+
+  // Happy hour timer
+  if (hhActive) {
+    const sLeft=Math.ceil(happyHour.timeLeft/1000);
+    drawText(`✨ ${sLeft}s`,W-8,STATUS_Y+22,PAL.gold,7,'right');
+  }
+
+  notifications.forEach((n,idx)=>{
+    const alpha=Math.min(1,n.life/60); ctx.save(); ctx.globalAlpha=alpha;
+    drawRoundRect(W/2-200,DIVIDER_Y-44-idx*30,400,26,4,'rgba(0,0,0,0.85)',PAL.accent,2);
+    drawText(n.msg,W/2,DIVIDER_Y-30-idx*30,PAL.accent,6,'center'); ctx.restore();
+  });
+
+  drawParticles(); drawFloats();
+}
+
+function drawShop() {
+  ctx.fillStyle=PAL.bg; ctx.fillRect(0,0,W,H);
+  // Starfield BG
+  for (let i=0;i<25;i++) {
+    const x=(i*137)%W, y=(i*89)%H;
+    ctx.fillStyle=`rgba(255,215,0,${0.04+i%4*0.01})`; ctx.fillRect(x,y,3,3);
+  }
+
+  // Header bar
+  ctx.fillStyle='#0f0620'; ctx.fillRect(0,0,W,60);
+  ctx.fillStyle=PAL.gold; ctx.fillRect(0,57,W,3);
+  drawText('UPGRADE SHOP',20,38,PAL.gold,14);
+  drawText(`DAY ${day+1} COMPLETE`,W/2,38,PAL.accent,9,'center');
+  drawRoundRect(W-210,12,200,36,6,'#1a3a00','#44ff88',2);
+  drawText(`WALLET: $${wallet}`,W-108,34,PAL.green,9,'center');
+
+  // ── LEFT PANEL: Day Recap ──
+  drawRoundRect(15,70,360,530,12,'#1c0e30',PAL.gold,3);
+  drawText('DAY RECAP',197,104,PAL.accent,9,'center');
+  drawText(DAYS[day].label.toUpperCase(),197,124,PAL.textDim,6,'center');
+
+  const pct=customersServed/DAYS[day].customers;
+  const grade=pct===1?'S':pct>=0.8?'A':pct>=0.6?'B':pct>=0.4?'C':'D';
+  const gColor=pct===1?PAL.gold:pct>=0.8?PAL.green:pct>=0.6?PAL.teal:pct>=0.4?PAL.accent:PAL.red;
+
+  const statRows=[
+    { label:'Customers served', value:`${customersServed}/${DAYS[day].customers}`, color:PAL.green },
+    { label:'Left angry',       value:customersAngry,                              color:PAL.red   },
+    { label:'Tips earned',      value:`$${dayTips}`,                               color:PAL.teal  },
+    { label:'Day earnings',     value:`$${dayScore}`,                              color:PAL.gold  },
+    { label:'Daily special',    value:dailySpecial?DISHES[dailySpecial].emoji+' '+DISHES[dailySpecial].name:'-', color:PAL.accent },
+    { label:'Total score',      value:`$${score}`,                                 color:PAL.accent},
+  ];
+  statRows.forEach((row,i)=>{
+    const ry=148+i*52;
+    drawRoundRect(32,ry,326,40,5,'#2a1845','#4a2a6a',1);
+    drawText(row.label,50,ry+24,PAL.textDim,5);
+    drawText(String(row.value),340,ry+24,row.color,7,'right');
+  });
+
+  // Grade
+  drawRoundRect(60,468,130,100,10,'#2a1845',gColor,2);
+  drawText('GRADE',125,498,PAL.textDim,7,'center');
+  drawText(grade,125,550,gColor,30,'center');
+
+  // Next day preview
+  if (day+1 < DAYS.length) {
+    drawRoundRect(200,468,160,100,10,'#1a1830','#4a2a6a',1);
+    drawText('NEXT DAY',280,492,PAL.textDim,5,'center');
+    drawText(`Day ${day+2}`,280,516,PAL.text,7,'center');
+    drawText(DAYS[day+1].label,280,540,PAL.accent,5,'center');
+  } else {
+    drawRoundRect(200,468,160,100,10,'#1a2a00','#44ff88',1);
+    drawText('FINAL DAY',280,492,PAL.textDim,5,'center');
+    drawText('DONE!',280,530,PAL.green,10,'center');
+  }
+
+  // ── RIGHT PANEL: Upgrades ──
+  drawRoundRect(390,70,395,530,12,'#1c0e30',PAL.gold,3);
+  drawText('UPGRADES',587,104,PAL.accent,9,'center');
+
+  shopButtons = [];
+  UPGRADE_DEFS.forEach((def,i)=>{
+    const col=i%2, row=Math.floor(i/2);
+    const cx=402+col*192, cy=125+row*130;
+    const cw=178, ch=115;
+    const level=upgrades[def.key];
+    const maxed=level>=def.max;
+    const cost=maxed?null:def.costs[level];
+    const canAfford=!maxed&&wallet>=cost;
+
+    drawRoundRect(cx,cy,cw,ch,8,
+      maxed?'#1a3a1a':'#2a1845',
+      maxed?PAL.green:canAfford?PAL.gold:'#4a2a6a',2);
+
+    ctx.font='18px serif'; ctx.textAlign='left'; ctx.textBaseline='middle';
+    ctx.fillText(def.emoji,cx+8,cy+18);
+    drawText(def.label,cx+34,cy+20,PAL.text,6,'left','middle');
+    drawText(def.desc,cx+8,cy+38,PAL.textDim,5);
+
+    // Level pips
+    for (let l=0;l<def.max;l++) {
+      ctx.fillStyle=l<level?PAL.gold:'#4a2a6a';
+      ctx.beginPath(); ctx.arc(cx+12+l*14,cy+58,5,0,Math.PI*2); ctx.fill();
+    }
+
+    if (maxed) {
+      drawRoundRect(cx+8,cy+76,cw-16,26,4,'#1a4a1a',PAL.green,1);
+      drawText('MAXED',cx+cw/2,cy+94,PAL.green,7,'center','middle');
+    } else {
+      const bg=canAfford?'#1a3a00':'#2a1010';
+      const br=canAfford?PAL.green:'#664444';
+      drawRoundRect(cx+8,cy+76,cw-16,26,4,bg,br,1);
+      drawText(`BUY $${cost}`,cx+cw/2,cy+94,canAfford?PAL.green:PAL.textDim,7,'center','middle');
+      if (canAfford) shopButtons.push({x:cx+8,y:cy+76,w:cw-16,h:26,key:def.key,cost});
+    }
+  });
+
+  // ── CONTINUE button ──
+  const bx=W/2-130,by=616,bw=260,bh=38;
+  continueButton={x:bx,y:by,w:bw,h:bh};
+  const t=Date.now()/1000, pulse=Math.sin(t*3)*0.15+0.85;
+  ctx.save(); ctx.globalAlpha=pulse;
+  drawRoundRect(bx,by,bw,bh,8,'#1a4000',PAL.green,3); ctx.restore();
+  const nextLabel=day+1<DAYS.length?`CONTINUE →  DAY ${day+2}`:'CONTINUE → FINAL';
+  drawText(nextLabel,W/2,by+22,PAL.green,9,'center','middle');
+}
+
+function drawGameOver() {
+  ctx.fillStyle=PAL.bg; ctx.fillRect(0,0,W,H);
+  const t=Date.now()/1000, pulse=Math.sin(t*2)*0.05+0.95;
+  drawRoundRect(80,50,640,540,16,'#1c0e30',PAL.gold,4);
+  ctx.save(); ctx.translate(W/2,130); ctx.scale(pulse,pulse);
+  drawText("ROHAN'S",0,-30,PAL.gold,22,'center');
+  drawText('RESTAURANT',0,10,PAL.accent,16,'center');
+  ctx.restore();
+  drawText('ALL 5 DAYS COMPLETE!',W/2,198,PAL.green,10,'center');
+  drawText('FINAL SCORE',W/2,255,PAL.textDim,9,'center');
+  drawText(`$${score}`,W/2,318,PAL.gold,28,'center');
+  const rank=score>=600?'MASTER CHEF':score>=400?'SOUS CHEF':score>=250?'LINE COOK':'TRAINEE';
+  const rc  =score>=600?PAL.gold:score>=400?PAL.green:score>=250?PAL.teal:PAL.accent;
+  drawText('RANK:',W/2,378,PAL.textDim,9,'center');
+  drawText(rank,W/2,428,rc,13,'center');
+  drawRoundRect(200,460,400,60,8,'#1c0e30','#4a2a6a',2);
+  drawText(`Upgrades bought: ${Object.values(upgrades).reduce((a,b)=>a+b,0)}`,W/2,496,PAL.textDim,7,'center');
+  if (Math.floor(t*2)%2===0) drawText('▶ CLICK TO PLAY AGAIN',W/2,555,PAL.green,10,'center');
+}
+
+// ─── MAIN LOOP ────────────────────────────────────────────────────────────────
+
+function draw(now) {
+  ctx.fillStyle=PAL.bg; ctx.fillRect(0,0,W,H);
+  update(now);
+  if      (state==='TITLE')    drawTitle();
+  else if (state==='PLAYING')  drawPlaying();
+  else if (state==='SHOP')     drawShop();
+  else if (state==='GAME_OVER') drawGameOver();
+  requestAnimationFrame(draw);
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+
+canvas.addEventListener('click', e => {
+  const r=canvas.getBoundingClientRect();
+  handleClick((e.clientX-r.left)*(W/r.width), (e.clientY-r.top)*(H/r.height));
+});
+
+canvas.addEventListener('mousemove', e => {
+  const r=canvas.getBoundingClientRect();
+  const cx=(e.clientX-r.left)*(W/r.width), cy=(e.clientY-r.top)*(H/r.height);
+  let clickable=false;
+  if (state==='TITLE'||state==='GAME_OVER') {
+    clickable=true;
+  } else if (state==='SHOP') {
+    for (const btn of shopButtons) {
+      if (cx>=btn.x&&cx<=btn.x+btn.w&&cy>=btn.y&&cy<=btn.y+btn.h){clickable=true;break;}
+    }
+    if (!clickable&&continueButton) {
+      const b=continueButton;
+      if (cx>=b.x&&cx<=b.x+b.w&&cy>=b.y&&cy<=b.y+b.h) clickable=true;
+    }
+  } else if (state==='PLAYING') {
+    if (headChefMode) {
+      for (const qb of queueButtons) {
+        if (cx>=qb.x&&cx<=qb.x+qb.w&&cy>=qb.y&&cy<=qb.y+qb.h){clickable=true;break;}
+      }
+      if (!clickable && selectedOrder) {
+        for (let i=0;i<stations.length;i++) {
+          const def=STATION_SLOT_DEFS[stations[i].slotIdx];
+          if (!stations[i].cooking&&!stations[i].done&&
+              cx>=def.x&&cx<=def.x+STATION_W&&cy>=def.y&&cy<=def.y+STATION_H){clickable=true;break;}
+        }
+      }
+    } else {
+      for (let i=0;i<tables.length;i++) {
+        const c=tables[i]; if (!c) continue;
+        const s=TABLE_SLOTS[i];
+        if (Math.abs(cx-s.x)<55&&Math.abs(cy-s.y)<55){clickable=true;break;}
+      }
+      if (!clickable) for (let i=0;i<stations.length;i++) {
+        const def=STATION_SLOT_DEFS[stations[i].slotIdx];
+        if (cx>=def.x&&cx<=def.x+STATION_W&&cy>=def.y&&cy<=def.y+STATION_H){clickable=true;break;}
+      }
+    }
+  }
+  canvas.className=clickable?'clickable':'';
+});
+
+// ─── BOOT ─────────────────────────────────────────────────────────────────────
+
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
